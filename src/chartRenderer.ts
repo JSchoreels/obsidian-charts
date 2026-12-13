@@ -5,10 +5,25 @@ import { MarkdownPostProcessorContext, MarkdownRenderChild, parseYaml, TFile } f
 import { generateInnerColors, renderError } from 'src/util';
 import type { ImageOptions } from './constants/settingsConstants';
 import type ChartPlugin from 'src/main';
+import { appendBestFit } from './regression';
 import { generateTableData } from 'src/chartFromTable';
 import annotationPlugin from 'chartjs-plugin-annotation'
 
 Chart.register(...registerables, annotationPlugin, SankeyController, Flow);
+
+function getChartStyle(el: HTMLElement): CSSStyleDeclaration {
+    // Live Preview can render a block before it is attached to its window.
+    return getComputedStyle(el.isConnected ? el : el.ownerDocument.body);
+}
+
+function getThemeColors(style: CSSStyleDeclaration): string[] {
+    const colors: string[] = [];
+    for (let i = 1; ; i++) {
+        const color = style.getPropertyValue(`--chart-color-${i}`).trim();
+        if (!color) return colors;
+        colors.push(color);
+    }
+}
 
 // I need to refactor this
 // Or just rewrite it completely
@@ -22,21 +37,10 @@ export default class Renderer {
     }
 
     async datasetPrep(yaml: any, el: HTMLElement, themeColors = false): Promise<{ chartOptions: ChartConfiguration; width: string; }> {
+        const style = getChartStyle(el);
         let datasets = [];
         if (!yaml.id) {
-            const colors = [];
-            if (this.plugin.settings.themeable || themeColors) {
-                let i = 1;
-                while (true) {
-                    let color = getComputedStyle(el).getPropertyValue(`--chart-color-${i}`);
-                    if (color) {
-                        colors.push(color);
-                        i++;
-                    } else {
-                        break;
-                    }
-                }
-            }
+            const colors = this.plugin.settings.themeable || themeColors ? getThemeColors(style) : [];
             for (let i = 0; yaml.series.length > i; i++) {
                 const {title, ...rest} = yaml.series[i];
                 const dataset = {
@@ -59,27 +63,31 @@ export default class Renderer {
                 }
                 datasets.push(dataset);
             }
+            appendBestFit(yaml, yaml.labels, datasets, colors.length ? colors : this.plugin.settings.colors);
         }
 
         let time = yaml.time ? { type: 'time', time: { unit: yaml.time } } : null
 
         let labels = yaml.labels;
 
-        const gridColor = getComputedStyle(el).getPropertyValue('--background-modifier-border');
+        const color = yaml.textColor || style.getPropertyValue('--text-muted').trim() || Chart.defaults.color;
+        const gridColor = style.getPropertyValue('--background-modifier-border').trim() || undefined;
+
+        // Table reads are asynchronous. Another block can render before this chart is created.
+        const commonOptions = {
+            animation: { duration: 0 },
+            color,
+            font: { family: style.getPropertyValue('--mermaid-font').trim() || Chart.defaults.font.family },
+            plugins: {
+                legend: {
+                    display: yaml.legend ?? true,
+                    position: yaml.legendPosition ?? "top",
+                },
+            },
+            layout: { padding: yaml.padding },
+        };
 
         let chartOptions: ChartConfiguration;
-
-        Chart.defaults.color = yaml.textColor || getComputedStyle(el).getPropertyValue('--text-muted');
-        Chart.defaults.font.family = getComputedStyle(el).getPropertyValue('--mermaid-font');
-        Chart.defaults.plugins = {
-            ...Chart.defaults.plugins,
-            legend: {
-                ...Chart.defaults.plugins.legend,
-                display: yaml.legend ?? true,
-                position: yaml.legendPosition ?? "top",
-            },
-        };
-        Chart.defaults.layout.padding = yaml.padding;
 
         if (yaml.type == 'radar' || yaml.type == 'polarArea') {
             (chartOptions as ChartConfiguration<"polarArea" | "radar">) = {
@@ -89,18 +97,18 @@ export default class Renderer {
                     datasets
                 },
                 options: {
-                    animation: {
-                        duration: 0
-                    },
+                    ...commonOptions,
                     scales: {
                         //@ts-ignore
                         r: {
                             ...time,
                             grid: { color: gridColor },
+                            pointLabels: { color },
                             beginAtZero: yaml.beginAtZero,
                             max: yaml.rMax,
                             min: yaml.rMin,
                             ticks: {
+                                color,
                                 backdropColor: gridColor
                             }
                         },
@@ -115,9 +123,7 @@ export default class Renderer {
                     datasets
                 },
                 options: {
-                    animation: {
-                        duration: 0
-                    },
+                    ...commonOptions,
                     indexAxis: yaml.indexAxis,
                     spanGaps: yaml.spanGaps,
                     scales: {
@@ -126,6 +132,7 @@ export default class Renderer {
                             max: yaml.yMax,
                             reverse: yaml.yReverse,
                             ticks: {
+                                color,
                                 display: yaml.yTickDisplay,
                                 padding: yaml.yTickPadding
                             },
@@ -134,6 +141,7 @@ export default class Renderer {
                             beginAtZero: yaml.beginAtZero,
                             grid: { color: gridColor },
                             title: {
+                                color,
                                 display: yaml.yTitle,
                                 text: yaml.yTitle
                             }
@@ -145,6 +153,7 @@ export default class Renderer {
                             max: yaml.xMax,
                             reverse: yaml.xReverse,
                             ticks: {
+                                color,
                                 display: yaml.xTickDisplay,
                                 padding: yaml.xTickPadding
                             },
@@ -152,6 +161,7 @@ export default class Renderer {
                             stacked: yaml.stacked,
                             grid: { color: gridColor },
                             title: {
+                                color,
                                 display: yaml.xTitle,
                                 text: yaml.xTitle
                             }
@@ -180,11 +190,7 @@ export default class Renderer {
                     labels,
                     datasets,
                 },
-                options: {
-                    animation: {
-                        duration: 0
-                    },
-                }
+                options: commonOptions,
             }
         }else {
             (chartOptions as ChartConfiguration<"pie" | "doughnut" | "bubble" | "scatter">) = {
@@ -194,9 +200,11 @@ export default class Renderer {
                     datasets
                 },
                 options: {
-                    animation: {
-                        duration: 0
-                    },
+                    ...commonOptions,
+                    scales: yaml.type === 'bubble' || yaml.type === 'scatter' ? {
+                        x: { ticks: { color } },
+                        y: { ticks: { color } },
+                    } : undefined,
                     //@ts-ignore
                     spanGaps: yaml.spanGaps,
                 }
@@ -205,25 +213,45 @@ export default class Renderer {
         return { chartOptions, width: yaml.width };
     }
 
-    /**
-     * @param yaml the copied codeblock
-     * @returns base64 encoded image in png format
-     */
-    async imageRenderer(yaml: string, options: ImageOptions): Promise<string> {
-        const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+    async readTable(yaml: any, sourcePath: string) {
+        const { metadataCache, vault } = this.plugin.app;
+        const file = yaml.file
+            ? metadataCache.getFirstLinkpathDest(yaml.file, sourcePath)
+            : vault.getAbstractFileByPath(sourcePath) as TFile;
+        if (!file) throw new Error('Invalid table file');
+
+        const pos = metadataCache.getFileCache(file)?.sections?.find(section => section.id === yaml.id)?.position;
+        if (!pos) throw new Error('Invalid id and/or file');
+
+        const table = (await vault.cachedRead(file)).substring(pos.start.offset, pos.end.offset);
+        return generateTableData(table, yaml.layout ?? 'columns', yaml.select);
+    }
+
+    async imageRenderer(yaml: string, options: ImageOptions, sourcePath: string): Promise<string> {
+        let config = parseYaml(yaml.replace("```chart", "").replace("```", "").replace(/\t/g, '    '));
+        if (config.id) {
+            const { labels, dataFields } = await this.readTable(config, sourcePath);
+            if (!dataFields.length) throw new Error('No matching series in the table');
+            config = {
+                ...config,
+                id: undefined,
+                labels,
+                series: dataFields.map(({ dataTitle, data }) => ({ title: dataTitle, data })),
+            };
+        }
+
+        const { chartOptions } = await this.datasetPrep(config, document.body);
         const destination = document.createElement('canvas');
-        const destinationContext = destination.getContext("2d");
-
-        const chartOptions = await this.datasetPrep(await parseYaml(yaml.replace("```chart", "").replace("```", "").replace(/\t/g, '    ')), document.body);
-
-        new Chart(destinationContext, chartOptions.chartOptions);
-
-        document.body.append(destination);
-        await delay(250);
-        const dataurl = destination.toDataURL(options.format, options.quality);
-        document.body.removeChild(destination);
-
-        return dataurl.substring(dataurl.indexOf(',') + 1);
+        const chart = new Chart(destination.getContext('2d'), chartOptions);
+        try {
+            document.body.append(destination);
+            await new Promise(resolve => setTimeout(resolve, 250));
+            const dataurl = destination.toDataURL(options.format, options.quality);
+            return dataurl.substring(dataurl.indexOf(',') + 1);
+        } finally {
+            chart.destroy();
+            destination.remove();
+        }
     }
 
     renderRaw(data: any, el: HTMLElement): Chart | null {
@@ -277,35 +305,9 @@ class ChartRenderChild extends MarkdownRenderChild {
             const data = await this.renderer.datasetPrep(this.data, this.el);
             let x: any = {};
             if (this.data.id) {
-                const colors = [];
-                if (this.renderer.plugin.settings.themeable) {
-                    let i = 1;
-                    while (true) {
-                        let color = getComputedStyle(this.el).getPropertyValue(`--chart-color-${i}`);
-                        if (color) {
-                            colors.push(color);
-                            i++;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                const colors = this.renderer.plugin.settings.themeable ? getThemeColors(getChartStyle(this.el)) : [];
                 x.datasets = [];
-                let linkDest: TFile;
-                if (this.data.file) linkDest = this.renderer.plugin.app.metadataCache.getFirstLinkpathDest(this.data.file, this.renderer.plugin.app.workspace.getActiveFile().path);
-                const pos = this.renderer.plugin.app.metadataCache.getFileCache(
-                    linkDest ?? this.renderer.plugin.app.vault.getAbstractFileByPath(this.ownPath) as TFile).sections.find(pre => pre.id === this.data.id)?.position;
-                if (!pos) {
-                    throw "Invalid id and/or file";
-                }
-
-                const tableString = (await this.renderer.plugin.app.vault.cachedRead(this.data.file ? linkDest : this.renderer.plugin.app.vault.getAbstractFileByPath(this.ownPath) as TFile)).substring(pos.start.offset, pos.end.offset);
-                let tableData;
-                try {
-                    tableData = generateTableData(tableString, this.data.layout ?? 'columns', this.data.select);
-                } catch (error) {
-                    throw "There is no table at that id and/or file"
-                }
+                const tableData = await this.renderer.readTable(this.data, this.ownPath);
                 x.labels = tableData.labels;
                 for (let i = 0; tableData.dataFields.length > i; i++) {
                     x.datasets.push({
@@ -318,6 +320,7 @@ class ChartRenderChild extends MarkdownRenderChild {
                         tension: this.data.tension ?? 0,
                     });
                 }
+                appendBestFit(this.data, x.labels, x.datasets, colors.length ? colors : this.renderer.plugin.settings.colors);
                 data.chartOptions.data.labels = x.labels;
                 data.chartOptions.data.datasets = x.datasets;
 
@@ -334,7 +337,10 @@ class ChartRenderChild extends MarkdownRenderChild {
     }
 
     changeHandler(file: TFile) {
-        if (this.data.file ? file.basename === this.data.file : file.path === this.ownPath) {
+        const sourcePath = this.data.file
+            ? this.renderer.plugin.app.metadataCache.getFirstLinkpathDest(this.data.file, this.ownPath)?.path
+            : this.ownPath;
+        if (file.path === sourcePath) {
             this.reload();
         }
     }
